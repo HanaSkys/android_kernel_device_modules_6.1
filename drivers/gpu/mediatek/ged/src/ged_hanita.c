@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Hanita FPS Engine - kernel side (/dev/hanita_pacer)
+ *
+ * SPDX-FileCopyrightText: 2026 HanaSkys
+ *
+ * Lets one userspace client (hanitad) add its own frequency floors and
+ * ceilings while a game runs:
+ *   CPU: one FREQ_QOS_MIN and one FREQ_QOS_MAX request per cpufreq policy.
+ *        They are aggregated by the kernel with everybody else's requests
+ *        (PowerHAL, thermal), so nothing is overwritten.
+ *   GPU: an extra floor/ceiling folded into GED's FPSGO limiter together with
+ *        PowerHAL's custom boost/upbound. Thermal and battery limiters keep a
+ *        higher priority in gpuppm.
+ *
+ * Only one writer at a time. Every request only lives while that writer keeps
+ * the device open: when it closes it or dies, all of them are dropped and the
+ * system is back to stock. Read-only opens (state) are always allowed.
+ *
+ * Protocol (one command per write, text):
+ *   cpu <cpu> <min_khz> <max_khz>   0 = no request for that bound
+ *   gpu <floor_idx> <ceil_idx>      OPP index (0 = fastest), -1 = no request
+ *   reset                           drop every request
+ * read() returns the current state.
+ */
+
+#include <linux/cpu.h>
+#include <linux/cpufreq.h>
+#include <linux/fs.h>
+#include <linux/kernel.h>
+#include <linux/miscdevice.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/pm_qos.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+
+#include "ged_base.h"
+#include "ged_dvfs.h"
+#include "ged_hanita.h"
+#if defined(CONFIG_MTK_GPUFREQ_V2)
+#include <ged_gpufreq_v2.h>
+#else
+#include <ged_gpufreq_v1.h>
+#endif
+
+#define HANITA_PACER_VERSION	1
+#define HANITA_MAX_POLICIES	4
+/* A ceiling never goes below this (or the cluster minimum), so the UI stays usable. */
+#define HANITA_CPU_CEIL_MIN_KHZ	1000000U
+#define HANITA_CMD_MAX		64
+#define HANITA_STATE_MAX	1024
+
+struct hanita_policy {
+	struct cpufreq_policy *policy;
+	struct freq_qos_request min_req;
+	struct freq_qos_request max_req;
+	unsigned int req_min;	/* kHz, 0 = none */
+	unsigned int req_max;	/* kHz, 0 = none */
+};
+
+static DEFINE_MUTEX(hanita_lock);
+static bool hanita_open;
+static struct hanita_policy hanita_pol[HANITA_MAX_POLICIES];
+static int hanita_gpu_floor = -1;
+static int hanita_gpu_ceil = -1;
+
+/* Finds (or starts tracking) the policy of @cpu. Called with hanita_lock held. */
+static struct hanita_policy *hanita_get_policy(unsigned int cpu)
+{
+	struct cpufreq_policy *policy;
+	int i, free_slot = -1, ret;
+
+	if (cpu >= nr_cpu_ids)
+		return ERR_PTR(-EINVAL);
+
+	for (i = 0; i < HANITA_MAX_POLICIES; i++) {
+		if (!hanita_pol[i].policy) {
+			if (free_slot < 0)
+				free_slot = i;
+			continue;
+		}
+		if (cpumask_test_cpu(cpu, hanita_pol[i].policy->related_cpus))
+			return &hanita_pol[i];
+	}
+	if (free_slot < 0)
+		return ERR_PTR(-ENOSPC);
+
+	policy = cpufreq_cpu_get(cpu);
+	if (!policy)
+		return ERR_PTR(-ENODEV);
+
+	ret = freq_qos_add_request(&policy->constraints, &hanita_pol[free_slot].min_req,
+				   FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
+	if (ret < 0)
+		goto put;
+	ret = freq_qos_add_request(&policy->constraints, &hanita_pol[free_slot].max_req,
+				   FREQ_QOS_MAX, FREQ_QOS_MAX_DEFAULT_VALUE);
+	if (ret < 0) {
+		freq_qos_remove_request(&hanita_pol[free_slot].min_req);
+		goto put;
+	}
+	hanita_pol[free_slot].policy = policy;
+	hanita_pol[free_slot].req_min = 0;
+	hanita_pol[free_slot].req_max = 0;
+	return &hanita_pol[free_slot];
+put:
+	cpufreq_cpu_put(policy);
+	return ERR_PTR(ret);
+}
+
+static int hanita_set_cpu(unsigned int cpu, unsigned int min_khz, unsigned int max_khz)
+{
+	struct hanita_policy *hp = hanita_get_policy(cpu);
+	unsigned int hw_min, hw_max;
+	int ret;
+
+	if (IS_ERR(hp))
+		return PTR_ERR(hp);
+
+	hw_min = hp->policy->cpuinfo.min_freq;
+	hw_max = hp->policy->cpuinfo.max_freq;
+
+	if (min_khz)
+		min_khz = min(min_khz, hw_max);
+	if (max_khz)
+		max_khz = clamp(max_khz, max(hw_min, HANITA_CPU_CEIL_MIN_KHZ), hw_max);
+	/* Our own ceiling wins over our own floor. */
+	if (min_khz && max_khz && min_khz > max_khz)
+		min_khz = max_khz;
+
+	ret = freq_qos_update_request(&hp->max_req,
+				      max_khz ? max_khz : FREQ_QOS_MAX_DEFAULT_VALUE);
+	if (ret < 0)
+		return ret;
+	ret = freq_qos_update_request(&hp->min_req,
+				      min_khz ? min_khz : FREQ_QOS_MIN_DEFAULT_VALUE);
+	if (ret < 0)
+		return ret;
+
+	hp->req_min = min_khz;
+	hp->req_max = max_khz;
+	return 0;
+}
+
+static int hanita_set_gpu(int floor_idx, int ceil_idx)
+{
+#ifdef ENABLE_COMMON_DVFS
+	int min_idx = ged_get_min_oppidx_real();
+
+	floor_idx = floor_idx < 0 ? -1 : min(floor_idx, min_idx);
+	ceil_idx = ceil_idx < 0 ? -1 : min(ceil_idx, min_idx);
+	ged_dvfs_hanita_set_gpu_limits(floor_idx, ceil_idx);
+	hanita_gpu_floor = floor_idx;
+	hanita_gpu_ceil = ceil_idx;
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+/* Drops every request. Called with hanita_lock held. */
+static void hanita_reset_locked(bool release_policies)
+{
+	int i;
+
+	for (i = 0; i < HANITA_MAX_POLICIES; i++) {
+		struct hanita_policy *hp = &hanita_pol[i];
+
+		if (!hp->policy)
+			continue;
+		if (release_policies) {
+			freq_qos_remove_request(&hp->max_req);
+			freq_qos_remove_request(&hp->min_req);
+			cpufreq_cpu_put(hp->policy);
+			hp->policy = NULL;
+		} else {
+			freq_qos_update_request(&hp->max_req, FREQ_QOS_MAX_DEFAULT_VALUE);
+			freq_qos_update_request(&hp->min_req, FREQ_QOS_MIN_DEFAULT_VALUE);
+		}
+		hp->req_min = 0;
+		hp->req_max = 0;
+	}
+	if (hanita_gpu_floor >= 0 || hanita_gpu_ceil >= 0)
+		hanita_set_gpu(-1, -1);
+}
+
+static int hanita_pacer_open(struct inode *inode, struct file *file)
+{
+	int ret = 0;
+
+	if (!(file->f_mode & FMODE_WRITE))
+		return 0;
+
+	mutex_lock(&hanita_lock);
+	if (hanita_open)
+		ret = -EBUSY;
+	else
+		hanita_open = true;
+	mutex_unlock(&hanita_lock);
+	return ret;
+}
+
+static int hanita_pacer_release(struct inode *inode, struct file *file)
+{
+	if (!(file->f_mode & FMODE_WRITE))
+		return 0;
+
+	mutex_lock(&hanita_lock);
+	hanita_reset_locked(true);
+	hanita_open = false;
+	mutex_unlock(&hanita_lock);
+	return 0;
+}
+
+static ssize_t hanita_pacer_write(struct file *file, const char __user *ubuf,
+				  size_t count, loff_t *ppos)
+{
+	char cmd[HANITA_CMD_MAX];
+	unsigned int cpu, min_khz, max_khz;
+	int floor_idx, ceil_idx, ret;
+
+	if (count == 0 || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, ubuf, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+
+	mutex_lock(&hanita_lock);
+	if (sscanf(cmd, "cpu %u %u %u", &cpu, &min_khz, &max_khz) == 3)
+		ret = hanita_set_cpu(cpu, min_khz, max_khz);
+	else if (sscanf(cmd, "gpu %d %d", &floor_idx, &ceil_idx) == 2)
+		ret = hanita_set_gpu(floor_idx, ceil_idx);
+	else if (!strncmp(cmd, "reset", 5)) {
+		hanita_reset_locked(false);
+		ret = 0;
+	} else
+		ret = -EINVAL;
+	mutex_unlock(&hanita_lock);
+
+	return ret < 0 ? ret : count;
+}
+
+static ssize_t hanita_pacer_read(struct file *file, char __user *ubuf,
+				 size_t count, loff_t *ppos)
+{
+	char *buf;
+	int len = 0, i;
+	ssize_t ret;
+
+	buf = kzalloc(HANITA_STATE_MAX, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	mutex_lock(&hanita_lock);
+	len += scnprintf(buf + len, HANITA_STATE_MAX - len, "hanita_pacer v%d\n",
+			 HANITA_PACER_VERSION);
+	for (i = 0; i < HANITA_MAX_POLICIES; i++) {
+		struct hanita_policy *hp = &hanita_pol[i];
+
+		if (!hp->policy)
+			continue;
+		len += scnprintf(buf + len, HANITA_STATE_MAX - len,
+			"cpu%u cpus=%*pbl cur=%u min=%u max=%u req_min=%u req_max=%u\n",
+			hp->policy->cpu, cpumask_pr_args(hp->policy->related_cpus),
+			hp->policy->cur, hp->policy->min, hp->policy->max,
+			hp->req_min, hp->req_max);
+	}
+	len += scnprintf(buf + len, HANITA_STATE_MAX - len,
+		"gpu cur_idx=%d opp_num=%d req_floor=%d req_ceil=%d\n",
+		ged_get_cur_oppidx(), ged_get_min_oppidx_real() + 1,
+		hanita_gpu_floor, hanita_gpu_ceil);
+	mutex_unlock(&hanita_lock);
+
+	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
+	kfree(buf);
+	return ret;
+}
+
+static const struct file_operations hanita_pacer_fops = {
+	.owner = THIS_MODULE,
+	.open = hanita_pacer_open,
+	.release = hanita_pacer_release,
+	.read = hanita_pacer_read,
+	.write = hanita_pacer_write,
+	.llseek = noop_llseek,
+};
+
+static struct miscdevice hanita_pacer_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "hanita_pacer",
+	.fops = &hanita_pacer_fops,
+	.mode = 0600,
+};
+
+static bool hanita_registered;
+
+/* Never fails GED: without the device the system simply runs stock. */
+void ged_hanita_init(void)
+{
+	int ret = misc_register(&hanita_pacer_dev);
+
+	if (ret) {
+		GED_LOGE("hanita_pacer: register failed (%d), FPS Engine disabled", ret);
+		return;
+	}
+	hanita_registered = true;
+	GED_LOGI("hanita_pacer: v%d ready", HANITA_PACER_VERSION);
+}
+
+void ged_hanita_exit(void)
+{
+	if (!hanita_registered)
+		return;
+	misc_deregister(&hanita_pacer_dev);
+	hanita_registered = false;
+}

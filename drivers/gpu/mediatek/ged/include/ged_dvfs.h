@@ -138,6 +138,8 @@ unsigned int ged_dvfs_get_gpu_blocking(void);
 unsigned int ged_dvfs_get_gpu_idle(void);
 unsigned int ged_dvfs_get_custom_ceiling_gpu_freq(void);
 unsigned int ged_dvfs_get_custom_boost_gpu_freq(void);
+/* Hanita FPS Engine: extra GPU floor/ceiling (OPP index, -1 = none) */
+void ged_dvfs_hanita_set_gpu_limits(int floor_id, int ceil_id);
 
 unsigned long ged_query_info(GED_INFO eType);
 

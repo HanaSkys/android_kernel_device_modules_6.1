@@ -79,6 +79,9 @@ static unsigned int g_bottom_freq_id;
 static unsigned int g_last_def_commit_freq_id;
 static unsigned int g_cust_upbound_freq_id;
 static unsigned int g_cust_boost_freq_id;
+/* Hanita FPS Engine: extra GPU floor/ceiling (OPP index, -1 = none) */
+static int g_hanita_floor_id = -1;
+static int g_hanita_ceil_id = -1;
 
 #define LIMITER_FPSGO 0
 #define LIMITER_APIBOOST 1
@@ -2599,10 +2602,36 @@ static unsigned int ged_dvfs_get_gpu_freq_level_count(void)
 	return ged_get_opp_num_real();
 }
 
+/*
+ * Hanita FPS Engine: OPP index 0 is the fastest, -1 = no request.
+ * The effective ceiling is the lowest frequency asked by PowerHAL or the
+ * engine; the effective floor the highest one, but never above the engine's
+ * ceiling. Without engine requests both equal PowerHAL's values (stock).
+ */
+static unsigned int ged_hanita_eff_ceil(void)
+{
+	if (g_hanita_ceil_id >= 0 &&
+		(unsigned int)g_hanita_ceil_id > g_cust_upbound_freq_id)
+		return g_hanita_ceil_id;
+	return g_cust_upbound_freq_id;
+}
+
+static unsigned int ged_hanita_eff_floor(void)
+{
+	unsigned int floor = g_cust_boost_freq_id;
+
+	if (g_hanita_floor_id >= 0 && (unsigned int)g_hanita_floor_id < floor)
+		floor = g_hanita_floor_id;
+	if (g_hanita_ceil_id >= 0 && floor < ged_hanita_eff_ceil())
+		floor = ged_hanita_eff_ceil();
+	return floor;
+}
+
 /* set buttom gpufreq from PowerHal by MIN_FREQ */
 static void ged_dvfs_custom_boost_gpu_freq(unsigned int ui32FreqLevel)
 {
 	int minfreq_idx;
+	unsigned int eff_id;
 
 	minfreq_idx = ged_get_min_oppidx_real();
 
@@ -2618,12 +2647,14 @@ static void ged_dvfs_custom_boost_gpu_freq(unsigned int ui32FreqLevel)
 	/* table_num - 1 => The lowest frequency */
 	g_cust_boost_freq_id = ui32FreqLevel;
 
-	ged_set_limit_floor(LIMITER_FPSGO, g_cust_boost_freq_id);
+	/* Hanita: PowerHAL's floor combined with the FPS Engine one */
+	eff_id = ged_hanita_eff_floor();
+	ged_set_limit_floor(LIMITER_FPSGO, eff_id);
 
 	gpu_cust_boost_freq = ged_get_freq_by_idx(g_cust_boost_freq_id);
-	if (g_cust_boost_freq_id < ged_get_cur_oppidx()) {
-		ged_dvfs_gpu_freq_commit(g_cust_boost_freq_id,
-			gpu_cust_boost_freq, GED_DVFS_CUSTOM_BOOST_COMMIT);
+	if (eff_id < ged_get_cur_oppidx()) {
+		ged_dvfs_gpu_freq_commit(eff_id,
+			ged_get_freq_by_idx(eff_id), GED_DVFS_CUSTOM_BOOST_COMMIT);
 	}
 
 	mutex_unlock(&gsDVFSLock);
@@ -2633,6 +2664,7 @@ static void ged_dvfs_custom_boost_gpu_freq(unsigned int ui32FreqLevel)
 static void ged_dvfs_custom_ceiling_gpu_freq(unsigned int ui32FreqLevel)
 {
 	int minfreq_idx;
+	unsigned int eff_id;
 
 	minfreq_idx = ged_get_min_oppidx_real();
 
@@ -2648,12 +2680,42 @@ static void ged_dvfs_custom_ceiling_gpu_freq(unsigned int ui32FreqLevel)
 	/* table_num - 1 => The lowest frequency */
 	g_cust_upbound_freq_id = ui32FreqLevel;
 
-	ged_set_limit_ceil(LIMITER_FPSGO, g_cust_upbound_freq_id);
+	/* Hanita: PowerHAL's ceiling combined with the FPS Engine one */
+	eff_id = ged_hanita_eff_ceil();
+	ged_set_limit_ceil(LIMITER_FPSGO, eff_id);
+	if (g_hanita_ceil_id >= 0)
+		ged_set_limit_floor(LIMITER_FPSGO, ged_hanita_eff_floor());
 
 	gpu_cust_upbound_freq = ged_get_freq_by_idx(g_cust_upbound_freq_id);
-	if (g_cust_upbound_freq_id > ged_get_cur_oppidx())
-		ged_dvfs_gpu_freq_commit(g_cust_upbound_freq_id,
-		gpu_cust_upbound_freq, GED_DVFS_CUSTOM_CEIL_COMMIT);
+	if (eff_id > ged_get_cur_oppidx())
+		ged_dvfs_gpu_freq_commit(eff_id,
+		ged_get_freq_by_idx(eff_id), GED_DVFS_CUSTOM_CEIL_COMMIT);
+
+	mutex_unlock(&gsDVFSLock);
+}
+
+/* Hanita FPS Engine (/dev/hanita_pacer): extra GPU floor/ceiling, -1 = none */
+void ged_dvfs_hanita_set_gpu_limits(int floor_id, int ceil_id)
+{
+	unsigned int floor, ceil;
+	int cur;
+
+	mutex_lock(&gsDVFSLock);
+
+	g_hanita_floor_id = floor_id;
+	g_hanita_ceil_id = ceil_id;
+	ceil = ged_hanita_eff_ceil();
+	floor = ged_hanita_eff_floor();
+	ged_set_limit_ceil(LIMITER_FPSGO, ceil);
+	ged_set_limit_floor(LIMITER_FPSGO, floor);
+
+	cur = ged_get_cur_oppidx();
+	if (cur >= 0 && floor < (unsigned int)cur)
+		ged_dvfs_gpu_freq_commit(floor, ged_get_freq_by_idx(floor),
+			GED_DVFS_CUSTOM_BOOST_COMMIT);
+	else if (cur >= 0 && ceil > (unsigned int)cur)
+		ged_dvfs_gpu_freq_commit(ceil, ged_get_freq_by_idx(ceil),
+			GED_DVFS_CUSTOM_CEIL_COMMIT);
 
 	mutex_unlock(&gsDVFSLock);
 }

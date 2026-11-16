@@ -46,6 +46,7 @@
 #include "ged_global.h"
 #include "ged_type.h"
 #include "ged_dcs.h"
+#include "ged_hanita.h"
 #include "mtk_drm_arr.h"
 #if defined(CONFIG_MTK_GPUFREQ_V2)
 #include <ged_gpufreq_v2.h>
@@ -858,6 +859,9 @@ static int ged_pdrv_probe(struct platform_device *pdev)
 	gpufreq_ged_log = 0;
 #endif /* GED_BUFFER_LOG_DISABLE */
 
+	/* Hanita FPS Engine: optional, never fails the probe */
+	ged_hanita_init();
+
 	GED_LOGI("@%s: ged driver probe done\n", __func__);
 
 ERROR:
@@ -869,6 +873,8 @@ ERROR:
  */
 static int ged_pdrv_remove(struct platform_device *pdev)
 {
+	ged_hanita_exit();
+
 #ifndef GED_BUFFER_LOG_DISABLE
 	ged_log_buf_free(gpufreq_ged_log);
 	gpufreq_ged_log = 0;
