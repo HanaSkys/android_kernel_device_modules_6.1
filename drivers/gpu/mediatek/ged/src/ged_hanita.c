@@ -17,9 +17,15 @@
  * the device open: when it closes it or dies, all of them are dropped and the
  * system is back to stock. Read-only opens (state) are always allowed.
  *
+ * Touch boost (v2): while the writer holds CPU ceilings, a finger landing on
+ * the touchscreen lifts them for a short time so the game answers the touch
+ * at full speed, then they come back. The input handler only queues work;
+ * nothing sleeps in the input path.
+ *
  * Protocol (one command per write, text):
  *   cpu <cpu> <min_khz> <max_khz>   0 = no request for that bound
  *   gpu <floor_idx> <ceil_idx>      OPP index (0 = fastest), -1 = no request
+ *   touch <ms>                      touch boost length, 0 = off (max 300)
  *   reset                           drop every request
  * read() returns the current state.
  */
@@ -27,6 +33,7 @@
 #include <linux/cpu.h>
 #include <linux/cpufreq.h>
 #include <linux/fs.h>
+#include <linux/input.h>
 #include <linux/kernel.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
@@ -34,6 +41,7 @@
 #include <linux/pm_qos.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #include "ged_base.h"
 #include "ged_dvfs.h"
@@ -44,12 +52,13 @@
 #include <ged_gpufreq_v1.h>
 #endif
 
-#define HANITA_PACER_VERSION	1
+#define HANITA_PACER_VERSION	2
 #define HANITA_MAX_POLICIES	4
 /* A ceiling never goes below this (or the cluster minimum), so the UI stays usable. */
 #define HANITA_CPU_CEIL_MIN_KHZ	1000000U
 #define HANITA_CMD_MAX		64
 #define HANITA_STATE_MAX	1024
+#define HANITA_TOUCH_MAX_MS	300
 
 struct hanita_policy {
 	struct cpufreq_policy *policy;
@@ -64,6 +73,136 @@ static bool hanita_open;
 static struct hanita_policy hanita_pol[HANITA_MAX_POLICIES];
 static int hanita_gpu_floor = -1;
 static int hanita_gpu_ceil = -1;
+
+/* Touch boost. touch_ms and has_ceiling are read from the input path. */
+static unsigned int hanita_touch_ms;
+static bool hanita_has_ceiling;
+static bool hanita_boosted;		/* hanita_lock */
+static unsigned long hanita_boosts;	/* hanita_lock */
+static void hanita_boost_fn(struct work_struct *work);
+static void hanita_unboost_fn(struct work_struct *work);
+static DECLARE_WORK(hanita_boost_work, hanita_boost_fn);
+static DECLARE_DELAYED_WORK(hanita_unboost_work, hanita_unboost_fn);
+
+/* Applies a policy's ceiling: none while a touch boost is running. */
+static int hanita_apply_max_locked(struct hanita_policy *hp)
+{
+	return freq_qos_update_request(&hp->max_req,
+		(hp->req_max && !hanita_boosted) ? hp->req_max : FREQ_QOS_MAX_DEFAULT_VALUE);
+}
+
+static void hanita_update_has_ceiling_locked(void)
+{
+	bool any = false;
+	int i;
+
+	for (i = 0; i < HANITA_MAX_POLICIES; i++)
+		if (hanita_pol[i].policy && hanita_pol[i].req_max)
+			any = true;
+	WRITE_ONCE(hanita_has_ceiling, any);
+}
+
+static void hanita_set_boost_locked(bool on)
+{
+	int i;
+
+	if (hanita_boosted == on)
+		return;
+	hanita_boosted = on;
+	if (on)
+		hanita_boosts++;
+	for (i = 0; i < HANITA_MAX_POLICIES; i++)
+		if (hanita_pol[i].policy)
+			hanita_apply_max_locked(&hanita_pol[i]);
+}
+
+static void hanita_boost_fn(struct work_struct *work)
+{
+	unsigned int ms = READ_ONCE(hanita_touch_ms);
+
+	if (!ms)
+		return;
+	mutex_lock(&hanita_lock);
+	if (hanita_has_ceiling)
+		hanita_set_boost_locked(true);
+	mutex_unlock(&hanita_lock);
+	/* Always end it, even if the end was queued before this ran. */
+	mod_delayed_work(system_highpri_wq, &hanita_unboost_work, msecs_to_jiffies(ms));
+}
+
+static void hanita_unboost_fn(struct work_struct *work)
+{
+	mutex_lock(&hanita_lock);
+	hanita_set_boost_locked(false);
+	mutex_unlock(&hanita_lock);
+}
+
+static void hanita_input_event(struct input_handle *handle, unsigned int type,
+			       unsigned int code, int value)
+{
+	unsigned int ms = READ_ONCE(hanita_touch_ms);
+	bool down = (type == EV_KEY && code == BTN_TOUCH && value == 1) ||
+		    (type == EV_ABS && code == ABS_MT_TRACKING_ID && value >= 0);
+
+	if (!down || !ms || !READ_ONCE(hanita_has_ceiling))
+		return;
+	queue_work(system_highpri_wq, &hanita_boost_work);
+	mod_delayed_work(system_highpri_wq, &hanita_unboost_work, msecs_to_jiffies(ms));
+}
+
+static int hanita_input_connect(struct input_handler *handler, struct input_dev *dev,
+				const struct input_device_id *id)
+{
+	struct input_handle *handle;
+	int err;
+
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "hanita_pacer";
+
+	err = input_register_handle(handle);
+	if (err)
+		goto err_free;
+	err = input_open_device(handle);
+	if (err)
+		goto err_unregister;
+	return 0;
+
+err_unregister:
+	input_unregister_handle(handle);
+err_free:
+	kfree(handle);
+	return err;
+}
+
+static void hanita_input_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+/* Touchscreens: absolute multi-touch positions. */
+static const struct input_device_id hanita_input_ids[] = {
+	{
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_ABSBIT,
+		.evbit = { BIT_MASK(EV_ABS) },
+		.absbit = { [BIT_WORD(ABS_MT_POSITION_X)] = BIT_MASK(ABS_MT_POSITION_X) },
+	},
+	{ },
+};
+
+static struct input_handler hanita_input_handler = {
+	.event = hanita_input_event,
+	.connect = hanita_input_connect,
+	.disconnect = hanita_input_disconnect,
+	.name = "hanita_pacer",
+	.id_table = hanita_input_ids,
+};
+static bool hanita_input_registered;
 
 /* Finds (or starts tracking) the policy of @cpu. Called with hanita_lock held. */
 static struct hanita_policy *hanita_get_policy(unsigned int cpu)
@@ -129,8 +268,8 @@ static int hanita_set_cpu(unsigned int cpu, unsigned int min_khz, unsigned int m
 	if (min_khz && max_khz && min_khz > max_khz)
 		min_khz = max_khz;
 
-	ret = freq_qos_update_request(&hp->max_req,
-				      max_khz ? max_khz : FREQ_QOS_MAX_DEFAULT_VALUE);
+	hp->req_max = max_khz;
+	ret = hanita_apply_max_locked(hp);
 	if (ret < 0)
 		return ret;
 	ret = freq_qos_update_request(&hp->min_req,
@@ -139,7 +278,7 @@ static int hanita_set_cpu(unsigned int cpu, unsigned int min_khz, unsigned int m
 		return ret;
 
 	hp->req_min = min_khz;
-	hp->req_max = max_khz;
+	hanita_update_has_ceiling_locked();
 	return 0;
 }
 
@@ -183,6 +322,9 @@ static void hanita_reset_locked(bool release_policies)
 	}
 	if (hanita_gpu_floor >= 0 || hanita_gpu_ceil >= 0)
 		hanita_set_gpu(-1, -1);
+	WRITE_ONCE(hanita_touch_ms, 0);
+	hanita_boosted = false;
+	hanita_update_has_ceiling_locked();
 }
 
 static int hanita_pacer_open(struct inode *inode, struct file *file)
@@ -206,6 +348,11 @@ static int hanita_pacer_release(struct inode *inode, struct file *file)
 	if (!(file->f_mode & FMODE_WRITE))
 		return 0;
 
+	/* Stop touch boosts first: their work takes hanita_lock. */
+	WRITE_ONCE(hanita_touch_ms, 0);
+	cancel_work_sync(&hanita_boost_work);
+	cancel_delayed_work_sync(&hanita_unboost_work);
+
 	mutex_lock(&hanita_lock);
 	hanita_reset_locked(true);
 	hanita_open = false;
@@ -219,6 +366,7 @@ static ssize_t hanita_pacer_write(struct file *file, const char __user *ubuf,
 	char cmd[HANITA_CMD_MAX];
 	unsigned int cpu, min_khz, max_khz;
 	int floor_idx, ceil_idx, ret;
+	unsigned int ms;
 
 	if (count == 0 || count >= sizeof(cmd))
 		return -EINVAL;
@@ -231,6 +379,12 @@ static ssize_t hanita_pacer_write(struct file *file, const char __user *ubuf,
 		ret = hanita_set_cpu(cpu, min_khz, max_khz);
 	else if (sscanf(cmd, "gpu %d %d", &floor_idx, &ceil_idx) == 2)
 		ret = hanita_set_gpu(floor_idx, ceil_idx);
+	else if (sscanf(cmd, "touch %u", &ms) == 1) {
+		WRITE_ONCE(hanita_touch_ms, min(ms, (unsigned int)HANITA_TOUCH_MAX_MS));
+		if (!ms)
+			hanita_set_boost_locked(false);
+		ret = 0;
+	}
 	else if (!strncmp(cmd, "reset", 5)) {
 		hanita_reset_locked(false);
 		ret = 0;
@@ -270,6 +424,10 @@ static ssize_t hanita_pacer_read(struct file *file, char __user *ubuf,
 		"gpu cur_idx=%d opp_num=%d req_floor=%d req_ceil=%d\n",
 		ged_get_cur_oppidx(), ged_get_min_oppidx_real() + 1,
 		hanita_gpu_floor, hanita_gpu_ceil);
+	len += scnprintf(buf + len, HANITA_STATE_MAX - len,
+		"touch ms=%u boosted=%d boosts=%lu input=%d\n",
+		READ_ONCE(hanita_touch_ms), hanita_boosted, hanita_boosts,
+		hanita_input_registered);
 	mutex_unlock(&hanita_lock);
 
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
@@ -305,6 +463,13 @@ void ged_hanita_init(void)
 		return;
 	}
 	hanita_registered = true;
+
+	/* Touch boost is optional: without it the pacer still works. */
+	ret = input_register_handler(&hanita_input_handler);
+	if (ret)
+		GED_LOGE("hanita_pacer: input handler failed (%d), no touch boost", ret);
+	else
+		hanita_input_registered = true;
 	GED_LOGI("hanita_pacer: v%d ready", HANITA_PACER_VERSION);
 }
 
@@ -314,4 +479,11 @@ void ged_hanita_exit(void)
 		return;
 	misc_deregister(&hanita_pacer_dev);
 	hanita_registered = false;
+	if (hanita_input_registered) {
+		input_unregister_handler(&hanita_input_handler);
+		hanita_input_registered = false;
+	}
+	WRITE_ONCE(hanita_touch_ms, 0);
+	cancel_work_sync(&hanita_boost_work);
+	cancel_delayed_work_sync(&hanita_unboost_work);
 }
